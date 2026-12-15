@@ -74,8 +74,8 @@ TCP_RECV_WINDOW_CAP_LO      = <TCP_RECV_WINDOW_CAP
 TCP_RECV_WINDOW_CAP_HI      = >TCP_RECV_WINDOW_CAP
 ; The send ring: data the application has queued and data sent but not yet
 ; acknowledged.  Up to TCP_TX_WINDOW bytes are in flight (and no more than the
-; peer's window), so several segments go out per round trip.
-TX_RING_BASE                = $7800        ; bank 4, above the ML call staging area
+; peer's window), so several segments go out per round trip.  Its place,
+; TX_RING_BANK:TX_RING_BASE, is set below (by default $7800 of EXEC_BANK).
 TX_RING_SIZE                = $0800        ; 2 KB, a power of two
 TX_RING_MASK_HI             = >(TX_RING_SIZE - 1)
 TCP_TX_WINDOW               = TX_RING_SIZE
@@ -104,17 +104,27 @@ ETH_RCV_BURST_MAX           = 8
 ; be loaded at $2000 in bank EXEC_BANK (the caller's MAP puts CPU $2000
 ; there): DMA lists name mega-ip's own buffers as EXEC_BANK and their CPU
 ; address, so any other load address sends the DMA elsewhere.  The receive
-; ring and the saved segment can be anywhere in RING_BUFFER_BANK.
-; Prog8's socket library loads such a build, ETH1.BIN, to $12000:
+; ring and the saved segment can be anywhere in RING_BUFFER_BANK, the send
+; ring anywhere in TX_RING_BANK.
+; Prog8's socket library loads such a build, ETHML.BIN, to $12000:
 ;   -D EXEC_BANK=1 -D RING_BUFFER_BANK=1 -D RING_BUFFER_BASE='$8000'
-;   -D TCP_OOO_BUFFER_BASE='$9000'
+;   -D TCP_OOO_BUFFER_BASE='$9000' -D ML_ONLY=1
+;   -D TX_RING_BANK=1 -D TX_RING_BASE='$9800'
     .weak                            ; (-D on the command line wins)
 EXEC_BANK = $04     ; code is running from $42000
 RING_BUFFER_BANK = $05
 RING_BUFFER_BASE = $0000
 TCP_OOO_BUFFER_BASE = $1000          ; one saved out-of-order TCP segment in bank 5
 ML_ONLY = 0                          ; 1: leave out what only BASIC uses (see below)
+TX_RING_BANK = EXEC_BANK             ; the send ring, reached by 28-bit pointer:
+TX_RING_BASE = $7800                 ; by default in the window, above the staging area
     .endweak
+TX_RING_BANK_HI = $00
+; Outside the window (CPU $2000-$7FFF of EXEC_BANK) the send ring leaves 2 KB
+; there for code.  It must not overlap the receive ring or the saved segment.
+.cerror TX_RING_BANK == RING_BUFFER_BANK && TX_RING_BASE < RING_BUFFER_BASE + $1000 && RING_BUFFER_BASE < TX_RING_BASE + TX_RING_SIZE, "the send ring overlaps the receive ring"
+.cerror TX_RING_BANK == RING_BUFFER_BANK && TX_RING_BASE < TCP_OOO_BUFFER_BASE + TCP_MSS && TCP_OOO_BUFFER_BASE < TX_RING_BASE + TX_RING_SIZE, "the send ring overlaps the saved segment"
+.cerror TX_RING_BASE + TX_RING_SIZE > $10000, "the send ring must fit in its bank"
 .cerror ML_ONLY != 0 && ML_ONLY != 1, "ML_ONLY is 0 or 1"
 
 ; The ML-only build (-D ML_ONLY=1) is for machine-language callers that use
@@ -5819,5 +5829,4 @@ ML_CALL_RET_X:          .byte $00
 ML_CALL_RET_Y:          .byte $00
 ML_CALL_RET_Z:          .byte $00
 
-.cerror * > TX_RING_BASE, "ML call staging area overlaps the send ring"
-.cerror TX_RING_BASE + TX_RING_SIZE > $8000, "the send ring exceeds the mapped bank-4 window"
+.cerror TX_RING_BANK == EXEC_BANK && TX_RING_BASE < * && TX_RING_BASE + TX_RING_SIZE > $2000, "the send ring overlaps mega-ip's code or data"

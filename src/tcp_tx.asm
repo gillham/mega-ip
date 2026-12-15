@@ -1,7 +1,9 @@
 ;=============================================================================
 ; TCP transmit: a send ring with a sliding window
 ;=============================================================================
-; The application's bytes go into a 2 KB ring at TX_RING_BASE.  Segments of
+; The application's bytes go into a 2 KB ring at TX_RING_BANK:TX_RING_BASE,
+; reached with [$fb],z (the caller's $fb-$fe are kept, as for the receive
+; ring), so it can be outside the mapped window.  Segments of
 ; up to TCP_PAYLOAD_MAX bytes are cut from it and sent while the bytes in
 ; flight stay within TCP_TX_WINDOW and the peer's window, so several segments
 ; go out per round trip.  An ACK frees the bytes it covers.
@@ -84,17 +86,52 @@ TCP_TX_FREE:
     rts
 .endif                                  ; !ML_ONLY
 
+; $fb-$fe saved, and pointing at the send ring's bank (the low two bytes are
+; the caller's to set).  A clobbered; X, Y, Z kept.
+TCP_TX_PTR_OPEN:
+    lda RBUF_PTR_LO
+    sta TXQ_SAVE_ZP+0
+    lda RBUF_PTR_HI
+    sta TXQ_SAVE_ZP+1
+    lda RBUF_PTR_BANK
+    sta TXQ_SAVE_ZP+2
+    lda RBUF_PTR_TOP
+    sta TXQ_SAVE_ZP+3
+    lda #TX_RING_BANK
+    sta RBUF_PTR_BANK
+    lda #TX_RING_BANK_HI
+    sta RBUF_PTR_TOP
+    rts
+
+; $fb-$fe back as they were.  A clobbered; X, Y, Z kept.
+TCP_TX_PTR_CLOSE:
+    lda TXQ_SAVE_ZP+0
+    sta RBUF_PTR_LO
+    lda TXQ_SAVE_ZP+1
+    sta RBUF_PTR_HI
+    lda TXQ_SAVE_ZP+2
+    sta RBUF_PTR_BANK
+    lda TXQ_SAVE_ZP+3
+    sta RBUF_PTR_TOP
+    rts
+
+TXQ_SAVE_ZP:    .byte 0, 0, 0, 0
+
 ; A -> ring[TXQ_HEAD], TXQ_HEAD moves on (wrapping).  No checks.  X, Y kept.
 TCP_TX_RING_PUT:
     pha
+    jsr TCP_TX_PTR_OPEN
     lda TXQ_HEAD
-    sta _put+1
+    sta RBUF_PTR_LO
     lda TXQ_HEAD+1
     ora #>TX_RING_BASE
-    sta _put+2
+    sta RBUF_PTR_HI
     pla
-_put:
-    sta TX_RING_BASE
+    phz
+    ldz #$00
+    sta [RBUF_PTR_LO],z
+    plz
+    jsr TCP_TX_PTR_CLOSE
     inc TXQ_HEAD
     bne _done
     lda TXQ_HEAD+1
@@ -496,15 +533,17 @@ TCP_TX_SEND_SEGMENT:
     sta TXQ_SCAN
     lda TXQ_NXT+1
     sta TXQ_SCAN+1
+    jsr TCP_TX_PTR_OPEN
+    phz
+    ldz #$00
     ldy #$00
 _copy_from_ring:
     lda TXQ_SCAN
-    sta _get+1
+    sta RBUF_PTR_LO
     lda TXQ_SCAN+1
     ora #>TX_RING_BASE
-    sta _get+2
-_get:
-    lda TX_RING_BASE
+    sta RBUF_PTR_HI
+    lda [RBUF_PTR_LO],z
     sta TCP_DATA_PAYLOAD,y
     inc TXQ_SCAN
     bne _scan_ok
@@ -516,6 +555,8 @@ _scan_ok:
     iny
     cpy TXQ_SEND_LEN
     bne _copy_from_ring
+    plz
+    jsr TCP_TX_PTR_CLOSE
 
     lda TXQ_SEND_LEN
     sta TCP_DATA_PAYLOAD_SIZE
