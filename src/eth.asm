@@ -100,12 +100,14 @@ ETH_RCV_BURST_MAX           = 8
 ; The reason is so that the standard MAP for BASIC remains in effect.
 ;
 ; The banks can be given on the 64tass command line (-D EXEC_BANK=1 ...) to
-; build for another place.  The code is always assembled at $2000; the
-; caller's MAP puts $2000 at the load address.  EXEC_BANK must be the bank
-; that the load address is in (DMA lists name mega-ip's own buffers by it).
-; Prog8's socket library loads such a build, ETH1.BIN, to $13000:
-;   -D EXEC_BANK=1 -D RING_BUFFER_BANK=1 -D RING_BUFFER_BASE='$9000'
-;   -D TCP_OOO_BUFFER_BASE='$a000'
+; build for another place.  The code is always assembled at $2000, and must
+; be loaded at $2000 in bank EXEC_BANK (the caller's MAP puts CPU $2000
+; there): DMA lists name mega-ip's own buffers as EXEC_BANK and their CPU
+; address, so any other load address sends the DMA elsewhere.  The receive
+; ring and the saved segment can be anywhere in RING_BUFFER_BANK.
+; Prog8's socket library loads such a build, ETH1.BIN, to $12000:
+;   -D EXEC_BANK=1 -D RING_BUFFER_BANK=1 -D RING_BUFFER_BASE='$8000'
+;   -D TCP_OOO_BUFFER_BASE='$9000'
     .weak                            ; (-D on the command line wins)
 EXEC_BANK = $04     ; code is running from $42000
 RING_BUFFER_BANK = $05
