@@ -609,9 +609,11 @@ _start_fail:
 ;===========================================================
 ; Poller (optional): returns A=status: 0=idle,1=wait,2=done,3=fail
 ;===========================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 DNS_POLL:
     lda DNS_STATE
     rts
+.endif                                  ; !ML_ONLY
 
 ;===========================================================
 ; Drive DNS retries (call from ETH_STATUS_POLL)

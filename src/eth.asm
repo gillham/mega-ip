@@ -113,7 +113,32 @@ EXEC_BANK = $04     ; code is running from $42000
 RING_BUFFER_BANK = $05
 RING_BUFFER_BASE = $0000
 TCP_OOO_BUFFER_BASE = $1000          ; one saved out-of-order TCP segment in bank 5
+ML_ONLY = 0                          ; 1: leave out what only BASIC uses (see below)
     .endweak
+.cerror ML_ONLY != 0 && ML_ONLY != 1, "ML_ONLY is 0 or 1"
+
+; The ML-only build (-D ML_ONLY=1) is for machine-language callers that use
+; the ML calls ($7600 table) for bytes and DNS: it leaves out the BASIC
+; string calls, PETSCII translation, the byte-at-a-time receive and the
+; staged call path, about 1.3 KB.  Their jump table entries stay where they
+; are and return zero.
+.if ML_ONLY
+ETH_TCP_SEND = ETH_RESERVED_ZERO
+ETH_TCP_SEND_STRING = ETH_RESERVED_ZERO
+RBUF_GET = ETH_RESERVED_ZERO
+ETH_DNS_LOOKUP = ETH_RESERVED_ZERO
+ETH_GET_DHCP_STATE = ETH_RESERVED_ZERO
+ETH_GET_GATEWAY_IP = ETH_RESERVED_ZERO
+ETH_GET_SUBNET_MASK = ETH_RESERVED_ZERO
+ETH_GET_PRIMARY_DNS = ETH_RESERVED_ZERO
+ETH_GET_REMOTE_IP = ETH_RESERVED_ZERO
+ETH_DNS_START_ASTR = ETH_RESERVED_ZERO
+ETH_DNS_LOOKUP_BUFFER = ETH_RESERVED_ZERO
+ETH_INIT_ML_SAFE = ETH_RESERVED_ZERO
+ETH_DNS_START_BUFFER_YLEN = ETH_RESERVED_ZERO
+ETH_ML_CALL_STAGED = ETH_RESERVED_ZERO
+ETH_RBUF_GET_BYTE = ETH_RESERVED_ZERO
+.endif
 RING_BUFFER_BANK_HI = $00
 RING_BUFFER_PAGE_MASK = $0f          ; 16 pages x 256 bytes = 4 KB
 ; the ring and the saved segment (one TCP_MSS segment) stay in their bank
@@ -1058,6 +1083,7 @@ _done:
 ;=============================================================================
 ; Queue payload for TCP send
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_TCP_SEND:
 
     jsr TCP_TX_CAN_SEND
@@ -1158,6 +1184,7 @@ _dest_addr:
     
     plp
     jmp ETH_TCP_SEND
+.endif                                  ; !ML_ONLY
 
 
 ;=============================================================================
@@ -3910,6 +3937,7 @@ _win_delta_hi: .byte 0
 ;=============================================================================
 ; Initiate a DNS lookup request
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_DNS_LOOKUP:
 
     ; A$ should contain the host name to lookup
@@ -3963,6 +3991,7 @@ DNS_LOOKUP_FAIL:
     ; handle failure (timeout, truncated, invalid, etc.)
     lda #$00
     rts
+.endif                                  ; !ML_ONLY
 
 ;=============================================================================
 ; Check state of the DNS lookup
@@ -3974,6 +4003,7 @@ ETH_GET_DNS_STATE:
 ;=============================================================================
 ; Copy A$ to the DNS HOST buffer (host_str) for lookup
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 COPY_ASTR_TO_DNS_HOST:
     ; get size of A$ if defined
     FAR_PEEK $00, $FD60
@@ -4038,6 +4068,7 @@ _dest_addr:
 _empty:
     sta host_str                ; A = 0
     rts
+.endif                                  ; !ML_ONLY
 
 ;=============================================================================
 ; ETH_GET_DNS_RESULT_IP
@@ -4424,6 +4455,7 @@ _restore_done:
 ;=============================================================================
 ; Routine to convert A from ASCII to PETSCII
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 CHAR_TRANSLATE:
     jmp CHAR_TRANSLATE_IMPL
 
@@ -4464,6 +4496,7 @@ _petscii_maybe_lower:
 
 _petscii_ascii_done:
     rts
+.endif                                  ; !ML_ONLY
 
 .include "tcp_seq.asm"
 
@@ -4489,6 +4522,7 @@ ETH_GET_LOCAL_IP:
 ;=============================================================================
 ; Get gateway IP
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_GET_GATEWAY_IP:
     lda GATEWAY_IP+0
     ldx GATEWAY_IP+1
@@ -4525,6 +4559,7 @@ ETH_GET_REMOTE_IP:
     ldy REMOTE_IP+2
     ldz REMOTE_IP+3
     rts
+.endif                                  ; !ML_ONLY
 
 ;=============================================================================
 ; Force TCP state closed for demos/listeners that want to immediately reuse
@@ -4567,6 +4602,7 @@ ETH_GET_ABI_INFO:
 ; Start a DNS lookup from BASIC A$ without blocking.
 ; Out: A = 1 if started, 0 if A$ was empty or invalid.
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_DNS_START_ASTR:
     jsr COPY_ASTR_TO_DNS_HOST
     lda host_str
@@ -4583,6 +4619,7 @@ ETH_DNS_START_ASTR:
 _dns_start_astr_fail:
     lda #$00
     rts
+.endif                                  ; !ML_ONLY
 
 ;=============================================================================
 ; TCP transmit idle status.
@@ -4603,6 +4640,7 @@ _tcp_tx_idle_yes:
 ;=============================================================================
 ; Routine to convert A from ASCII to PETSCII
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 CHAR_TRANSLATE_IMPL:
     pha
     lda CHARACTER_MODE
@@ -4630,6 +4668,7 @@ _char_printable:
 _char_no_translate:
     pla
     rts
+.endif                                  ; !ML_ONLY
 
 ;=============================================================================
 ;
@@ -4748,6 +4787,7 @@ _connect_frame_elapsed:
 
 CONNECT_LAST_RX_DEST_CLASS:  .byte $00
 
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_INIT_ML_SAFE:
     php
     sei
@@ -4790,6 +4830,7 @@ ETH_INIT_ML_SAFE:
     jsr ETH_CLEAR_DRIVER_STATE
     plp
     rts
+.endif                                  ; !ML_ONLY
 
 ;=============================================================================
 ; DNS helper routines
@@ -5089,12 +5130,12 @@ RBUF_BLOCK_SAVE47:    .byte $00
 RBUF_BLOCK_SAVE48:    .byte $00
 
 ;=============================================================================
-; The bank this build runs from (EXEC_BANK): a loader can tell a build for
-; another place from the one it expects.  Builds from before this entry
-; return 0 (ETH_RESERVED_ZERO).
+; The bank this build runs from (EXEC_BANK), plus $80 in the ML-only build:
+; a loader can tell a build for another place or ABI from the one it
+; expects.  Builds from before this entry return 0 (ETH_RESERVED_ZERO).
 ;=============================================================================
 ETH_GET_EXEC_BANK:
-    lda #EXEC_BANK
+    lda #EXEC_BANK + ML_ONLY * $80
     rts
 
 ETH_RESERVED_ZERO:
@@ -5575,6 +5616,7 @@ _send_byte_fail:
 ; Initiate a DNS lookup request from a caller buffer.
 ; In: A/X = source pointer, Y = source bank, Z = byte length.
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_DNS_LOOKUP_BUFFER:
     jsr ETH_DNS_COPY_BUFFER
     bcs ETH_DNS_LOOKUP_BUFFER_FAIL
@@ -5582,6 +5624,7 @@ ETH_DNS_LOOKUP_BUFFER:
 
 ETH_DNS_LOOKUP_BUFFER_FAIL:
     jmp DNS_LOOKUP_FAIL
+.endif                                  ; !ML_ONLY
 
 ;=============================================================================
 ; Start a DNS lookup from a caller buffer without blocking.
@@ -5613,6 +5656,7 @@ ETH_DNS_START_BUFFER_FAIL:
 ; C65 DOS variables at physical $10000-$11fff and color RAM at $1f800-$1ffff.
 ; Out: A = 1 if started, 0 if invalid input.
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_DNS_START_BUFFER_YLEN:
     jsr ETH_DNS_COPY_BUFFER_YLEN_BANK1
     bcs ETH_DNS_START_BUFFER_FAIL
@@ -5624,6 +5668,7 @@ ETH_DNS_START_BUFFER_YLEN:
 
     lda #$01
     rts
+.endif                                  ; !ML_ONLY
 
 ETH_DNS_COPY_BUFFER:
     sta DNS_COPY_SRC_ADDR+0
@@ -5633,6 +5678,7 @@ ETH_DNS_COPY_BUFFER:
     tza
     jmp ETH_DNS_COPY_BUFFER_LEN_A
 
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_DNS_COPY_BUFFER_YLEN_BANK1:
     sta DNS_COPY_SRC_ADDR+0
     stx DNS_COPY_SRC_ADDR+1
@@ -5654,6 +5700,7 @@ ETH_DNS_COPY_BUFFER_YLEN_BANK1:
 
 _bank1_range_ok:
     tya
+.endif                                  ; !ML_ONLY
 
 ETH_DNS_COPY_BUFFER_LEN_A:
     beq ETH_DNS_COPY_BUFFER_FAIL
@@ -5687,12 +5734,14 @@ DNS_COPY_DEST_ADDR:
     clc
     rts
 
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_DNS_COPY_BUFFER_BANK1_RANGE_FAIL:
     lda #$33
     lda DNS_COPY_SRC_ADDR+1
     lda DNS_COPY_SRC_ADDR+0
     sec
     rts
+.endif                                  ; !ML_ONLY
 
 ETH_DNS_COPY_BUFFER_FAIL:
     lda #$31
@@ -5703,6 +5752,7 @@ ETH_DNS_COPY_BUFFER_FAIL:
 ; Get one received TCP byte for ML callers without relying on carry across
 ; KERNAL JSRFAR. Out: X=1 and A=byte when a byte was read, X=0 when empty.
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 ETH_RBUF_GET_BYTE:
     jsr RBUF_GET
     bcs _ml_rbuf_empty
@@ -5753,6 +5803,7 @@ _ml_call_jsr:
     plp
     rts
 
+.endif                                  ; !ML_ONLY
 .cerror * > ML_CALL_STAGING_BASE, "ML extension table overlaps ML call staging area"
 
 * = ML_CALL_STAGING_BASE

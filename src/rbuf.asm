@@ -8,6 +8,7 @@
 ;=============================================================================
 ; In:  A = byte to store
 ; Out: C=0 success, C=1 full (A preserved on success)
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 RBUF_PUT:
     php
     sei
@@ -75,6 +76,7 @@ _pub:
     plp
     clc                         ; success
     rts
+.endif                                  ; !ML_ONLY
 
 
 
@@ -92,6 +94,7 @@ RBUF_FLUSH_RX:
 ; Returns byte in A
 ; Carry set if buffer empty, clear if success
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 RBUF_GET:
     php
     sei
@@ -162,6 +165,7 @@ _empty:
     plp
     sec
     rts
+.endif                                  ; !ML_ONLY
 
 RBUF_GET_SAVE_A:
     .byte $00
@@ -197,6 +201,7 @@ RBUF_SAVE_PTR_TOP:  .byte $00
 ;=============================================================================
 ; Carry set if full
 ;=============================================================================
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 RBUF_IS_FULL:
     ; compute next = head+1
     lda RBUF_HEAD_LO
@@ -224,3 +229,4 @@ _no:
 _yes:
     sec
     rts
+.endif                                  ; !ML_ONLY

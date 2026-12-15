@@ -72,6 +72,7 @@ TCP_TX_TAKE_PEER_WINDOW:
     rts
 
 ; TXQ_TMP := free space in the ring
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 TCP_TX_FREE:
     sec
     lda #<TX_RING_SIZE
@@ -81,6 +82,7 @@ TCP_TX_FREE:
     sbc TXQ_COUNT+1
     sta TXQ_TMP+1
     rts
+.endif                                  ; !ML_ONLY
 
 ; A -> ring[TXQ_HEAD], TXQ_HEAD moves on (wrapping).  No checks.  X, Y kept.
 TCP_TX_RING_PUT:
@@ -104,6 +106,7 @@ _done:
 
 ; Queue TCP_DATA_PAYLOAD (TCP_DATA_PAYLOAD_SIZE bytes, at most
 ; TCP_PAYLOAD_MAX).  C=1: too long, or no room for all of it.
+.if !ML_ONLY                            ; not in the ML-only build (-D ML_ONLY=1)
 TCP_TX_ENQUEUE_CURRENT:
     lda TCP_DATA_PAYLOAD_SIZE+1
     bne _fail
@@ -143,6 +146,7 @@ _success:
 _fail:
     sec
     rts
+.endif                                  ; !ML_ONLY
 
 ; Queue one byte (A) for the ML byte API.  It goes out at the next
 ; ETH_STATUS_POLL, with whatever else is queued by then.
