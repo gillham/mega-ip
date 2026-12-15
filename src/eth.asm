@@ -98,12 +98,25 @@ ETH_RCV_BURST_MAX           = 8
 
 ; This code is loaded to bank 4, starting at $2000 (BLOAD"eth.bin",P($42000),R)
 ; The reason is so that the standard MAP for BASIC remains in effect.
+;
+; The banks can be given on the 64tass command line (-D EXEC_BANK=1 ...) to
+; build for another place.  The code is always assembled at $2000; the
+; caller's MAP puts $2000 at the load address.  EXEC_BANK must be the bank
+; that the load address is in (DMA lists name mega-ip's own buffers by it).
+; Prog8's socket library loads such a build, ETH1.BIN, to $13000:
+;   -D EXEC_BANK=1 -D RING_BUFFER_BANK=1 -D RING_BUFFER_BASE='$9000'
+;   -D TCP_OOO_BUFFER_BASE='$a000'
+    .weak                            ; (-D on the command line wins)
 EXEC_BANK = $04     ; code is running from $42000
 RING_BUFFER_BANK = $05
-RING_BUFFER_BANK_HI = $00
 RING_BUFFER_BASE = $0000
-RING_BUFFER_PAGE_MASK = $0f          ; 16 pages x 256 bytes = 4 KB
 TCP_OOO_BUFFER_BASE = $1000          ; one saved out-of-order TCP segment in bank 5
+    .endweak
+RING_BUFFER_BANK_HI = $00
+RING_BUFFER_PAGE_MASK = $0f          ; 16 pages x 256 bytes = 4 KB
+; the ring and the saved segment (one TCP_MSS segment) stay in their bank
+.cerror RING_BUFFER_BASE + $1000 > $10000, "the receive ring must stay in its bank"
+.cerror TCP_OOO_BUFFER_BASE + TCP_MSS > $10000, "the saved segment must stay in its bank"
 RBUF_PTR_LO = $fb
 RBUF_PTR_HI = $fc
 RBUF_PTR_BANK = $fd
@@ -2024,7 +2037,8 @@ TCP_OOO_SAVE_CURRENT:
     ora TCP_RX_DATA_PAYLOAD_SIZE+1
     beq TCP_OOO_SAVE_DONE
 
-    ; Keep this slot bounded to one full-size segment (TCP_MSS: $51000-$515B3).
+    ; Keep this slot bounded to one full-size segment (TCP_MSS bytes from
+    ; TCP_OOO_BUFFER_BASE: $51000-$515B3 in the stock build).
     lda TCP_RX_DATA_PAYLOAD_SIZE+1
     cmp #>TCP_MSS
     bcc TCP_OOO_SAVE_LEN_OK
@@ -5072,6 +5086,15 @@ RBUF_BLOCK_SAVE46:    .byte $00
 RBUF_BLOCK_SAVE47:    .byte $00
 RBUF_BLOCK_SAVE48:    .byte $00
 
+;=============================================================================
+; The bank this build runs from (EXEC_BANK): a loader can tell a build for
+; another place from the one it expects.  Builds from before this entry
+; return 0 (ETH_RESERVED_ZERO).
+;=============================================================================
+ETH_GET_EXEC_BANK:
+    lda #EXEC_BANK
+    rts
+
 ETH_RESERVED_ZERO:
     lda #$00
     tax
@@ -5514,7 +5537,7 @@ _fin_retx_fail:
     jmp ETH_TCP_SEND_BYTE
     jmp ETH_DNS_LOOKUP_BUFFER
     jmp ETH_INIT_ML_SAFE
-    jmp ETH_RESERVED_ZERO
+    jmp ETH_GET_EXEC_BANK         ; $7609: A = EXEC_BANK (0 before it existed)
     jmp ETH_RESERVED_ZERO
     jmp ETH_DNS_START_BUFFER
     jmp ETH_RESERVED_ZERO
