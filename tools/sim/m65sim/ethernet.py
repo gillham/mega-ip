@@ -53,10 +53,12 @@ class Ethernet:
             return False
         dest = frame[:6]
         flags = 0
+        # A real MEGA65 marks a broadcast as multicast too: its group bit is
+        # set (seen on hardware: a stack that dropped multicast missed ARP)
+        if dest[0] & 1:
+            flags |= 0x10
         if dest == b'\xff' * 6:
             flags |= 0x20
-        elif dest[0] & 1:
-            flags |= 0x10
         if list(dest) == self.mac:
             flags |= 0x40
         if crc_error:

@@ -52,7 +52,7 @@ _not_full:
     ; pointer to RING_BUFFER_BASE + (HHI << 8), then index by HLO.
     lda #<RING_BUFFER_BASE
     sta RBUF_PTR_LO
-    lda #>RING_BUFFER_BASE
+    lda CTX_RX_HI
     clc
     adc HHI
     sta RBUF_PTR_HI
@@ -115,7 +115,7 @@ _not_empty:
     ; Read from physical bank-5 RING_BUFFER_BASE + (TAIL_HI << 8) + TAIL_LO.
     lda #<RING_BUFFER_BASE
     sta RBUF_PTR_LO
-    lda #>RING_BUFFER_BASE
+    lda CTX_RX_HI
     clc
     adc RBUF_TAIL_HI             ; select ring page
     sta RBUF_PTR_HI

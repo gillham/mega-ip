@@ -118,6 +118,9 @@ TCP_OOO_BUFFER_BASE = $1000          ; one saved out-of-order TCP segment in ban
 ML_ONLY = 0                          ; 1: leave out what only BASIC uses (see below)
 TX_RING_BANK = EXEC_BANK             ; the send ring, reached by 28-bit pointer:
 TX_RING_BASE = $7800                 ; by default in the window, above the staging area
+TCP_SOCKETS = 1                      ; TCP connections at once (sockets.asm)
+SOCKET0_SAVE = TCP_OOO_BUFFER_BASE + $0600   ; socket 0's context, when there are more
+EXTRA_SOCKETS_BASE = $2000           ; sockets 1.. ($2000 each), all in RING_BUFFER_BANK
     .endweak
 TX_RING_BANK_HI = $00
 ; Outside the window (CPU $2000-$7FFF of EXEC_BANK) the send ring leaves 2 KB
@@ -126,6 +129,7 @@ TX_RING_BANK_HI = $00
 .cerror TX_RING_BANK == RING_BUFFER_BANK && TX_RING_BASE < TCP_OOO_BUFFER_BASE + TCP_MSS && TCP_OOO_BUFFER_BASE < TX_RING_BASE + TX_RING_SIZE, "the send ring overlaps the saved segment"
 .cerror TX_RING_BASE + TX_RING_SIZE > $10000, "the send ring must fit in its bank"
 .cerror ML_ONLY != 0 && ML_ONLY != 1, "ML_ONLY is 0 or 1"
+.cerror TCP_SOCKETS < 1 || TCP_SOCKETS > 8, "TCP_SOCKETS is 1 to 8"
 
 ; The ML-only build (-D ML_ONLY=1) is for machine-language callers that use
 ; the ML calls ($7600 table) for bytes and DNS: it leaves out the BASIC
@@ -172,37 +176,10 @@ ML_CALL_STAGING_BASE = $77c0
 ; Keep this block directly after the public jump table unless callers are updated.
 * = STATE_BLOCK_BASE
 LOCAL_IP:               .byte 192, 168, 1, 75
-LOCAL_PORT:             .byte $c0, $00              ; ephemeral port 49152
-REMOTE_IP:              .byte 192, 168, 1, 1
-REMOTE_PORT:            .byte $00, $17
 GATEWAY_IP:             .byte 192, 168, 1, 1
 SUBNET_MASK:            .byte $ff, $ff, $ff, $00
 PRIMARY_DNS:            .byte 8, 8, 8, 8
-
 ETH_STATE:              .byte $00                   ; current state of ethernet
-TCP_STATE:              .byte $00
-
-REMOTE_ISN:             .byte $00, $00, $00, $00
-LOCAL_ISN:              .byte $00, $00, $00, $00
-LOCAL_ISN_TMP:          .byte $00                   ; temp values for seq number and ack number calcs
-REMOTE_ISN_TMP:         .byte $00, $00
-
-CONNECT_ACTIVE:         .byte $00                   ; 1 while a connect attempt is active
-CONNECT_SYN_SENT:       .byte $00                   ; 1 after we transmit SYN
-CONNECT_FAIL_LATCH:     .byte $00                   ; set by IRQ on RST/abort, polled/cleared in CONNECT_POLL
-CONNECT_RETRY_TICKS:    .byte $00
-CONNECT_RETRY_LEFT:     .byte $00
-CONNECT_LAST_RASTER_LO: .byte $00
-CONNECT_LAST_RASTER_HI: .byte $00
-CONNECT_EXPECT_ACK:     .byte $00, $00, $00, $00
-CONNECT_SYN_ISS:        .byte $00, $00, $00, $00
-
-TCP_LISTEN_PORT:        .byte $00, $00              ; ---- Passive-accept (single slot) ----
-TCP_LISTEN_STATE:       .byte $00                   ; 0=idle, 1=LISTEN, 2=SYN_RCVD
-TCP_ACCEPT_FLAGS:       .byte $00                   ; bit0=accepted, bit1=fail
-TCP_LISTEN_ENABLED:     .byte $00                   ; 0=off, 1=on
-TCP_SYNACK_ISS:         .byte $00, $00, $00, $00
-
 RX_COPY_REM_LO:         .byte 0
 RX_COPY_REM_HI:         .byte 0
 RX_CONSUMED_LO:         .byte 0
@@ -211,7 +188,6 @@ SKIP_LO:                .byte 0
 SKIP_HI:                .byte 0
 OFF_LO:                 .byte 0
 OFF_HI:                 .byte 0
-
 ETH_RX_TCP_FLAGS:       .byte $00                   ; recieved tcp pack flags
 ETH_TX_LEN_LSB:         .byte $00
 ETH_TX_LEN_MSB:         .byte $00
@@ -219,25 +195,12 @@ ETH_RX_FRAME_LEN_L:     .byte $00                   ; copied Ethernet frame leng
 ETH_RX_FRAME_LEN_H:     .byte $00
 ETH_RX_PAYLOAD_LEN_L:   .byte $00                   ; copied Ethernet payload length, excluding header/FCS
 ETH_RX_PAYLOAD_LEN_H:   .byte $00
-TIME_WAIT_COUNTER_LO:   .byte $58                   ; 2*MSL = 60 s -> 600 ticks of 100 ms -> 0x0258
-TIME_WAIT_COUNTER_HI:   .byte $02
-TIME_WAIT_FRAME_TICKS:  .byte TIME_WAIT_TICK_FRAMES
-TIME_WAIT_LAST_RASTER_LO: .byte $00
-TIME_WAIT_LAST_RASTER_HI: .byte $00
 CHARACTER_MODE:         .byte $00                   ; $00 = C= gfx (no translation), $01 = ASCII->PETSCII
-
-TCP_CLOSE_PENDING:      .byte 0                     ; 1 = app asked to close; FIN waits for TX to drain
 ETH_TX_SRC:             .word ETH_TX_FRAME_HEADER   ; buffer ETH_PACKET_SEND transmits from
 ACK_REPLY_PENDING:      .byte 0
 ACK_REPLY_LEN_L:        .byte 0
 ACK_REPLY_LEN_H:        .byte 0
 ACK_REPLY_PACKET:       .fill 60, $00               ; 60 bytes is enough (14+20+20), 60 gives slack
-
-RBUF_HEAD_LO:           .byte 0
-RBUF_HEAD_HI:           .byte 0                     ; 0..15
-RBUF_TAIL_LO:           .byte 0
-RBUF_TAIL_HI:           .byte 0                     ; 0..15
-
 TMP_TAIL_LO:            .byte 0
 TMP_TAIL_HI:            .byte 0
 TMP_HEAD_LO:            .byte 0
@@ -248,20 +211,83 @@ HLO:                    .byte 0
 HHI:                    .byte 0
 FREE_LO:                .byte 0
 FREE_HI:                .byte 0
+RX_META0:               .byte $00
+RX_META1:               .byte $00
+ETH_RCV_BURST_LEFT:     .byte $00
+tmp_raster:             .byte 0
 
+; ---- One TCP connection's state: the socket context ----
+; Everything a connection keeps from one call to the next is here, in one
+; block, so that with TCP_SOCKETS > 1 a socket is switched in and out by
+; copying the block (CTX_SWITCH).  Each socket has its own rings: their
+; places come first.
+CTX_START:
+CTX_RX_HI:              .byte >RING_BUFFER_BASE     ; the receive ring's page (RING_BUFFER_BANK)
+CTX_OOO_HI:             .byte >TCP_OOO_BUFFER_BASE  ; the saved segment's page (RING_BUFFER_BANK)
+CTX_TX_HI:              .byte >TX_RING_BASE         ; the send ring's page
+CTX_TX_BANK:            .byte TX_RING_BANK          ; and its bank
+LOCAL_PORT:             .byte $c0, $00              ; ephemeral port 49152
+REMOTE_IP:              .byte 192, 168, 1, 1
+REMOTE_PORT:            .byte $00, $17
+TCP_STATE:              .byte $00
+REMOTE_ISN:             .byte $00, $00, $00, $00
+LOCAL_ISN:              .byte $00, $00, $00, $00
+LOCAL_ISN_TMP:          .byte $00                   ; temp values for seq number and ack number calcs
+REMOTE_ISN_TMP:         .byte $00, $00
+CONNECT_ACTIVE:         .byte $00                   ; 1 while a connect attempt is active
+CONNECT_SYN_SENT:       .byte $00                   ; 1 after we transmit SYN
+CONNECT_FAIL_LATCH:     .byte $00                   ; set by IRQ on RST/abort, polled/cleared in CONNECT_POLL
+CONNECT_RETRY_TICKS:    .byte $00
+CONNECT_RETRY_LEFT:     .byte $00
+CONNECT_LAST_RASTER_LO: .byte $00
+CONNECT_LAST_RASTER_HI: .byte $00
+CONNECT_EXPECT_ACK:     .byte $00, $00, $00, $00
+CONNECT_SYN_ISS:        .byte $00, $00, $00, $00
+TCP_LISTEN_PORT:        .byte $00, $00              ; ---- Passive-accept (single slot) ----
+TCP_LISTEN_STATE:       .byte $00                   ; 0=idle, 1=LISTEN, 2=SYN_RCVD
+TCP_ACCEPT_FLAGS:       .byte $00                   ; bit0=accepted, bit1=fail
+TCP_LISTEN_ENABLED:     .byte $00                   ; 0=off, 1=on
+TCP_SYNACK_ISS:         .byte $00, $00, $00, $00
+TIME_WAIT_COUNTER_LO:   .byte $58                   ; 2*MSL = 60 s -> 600 ticks of 100 ms -> 0x0258
+TIME_WAIT_COUNTER_HI:   .byte $02
+TIME_WAIT_FRAME_TICKS:  .byte TIME_WAIT_TICK_FRAMES
+TIME_WAIT_LAST_RASTER_LO: .byte $00
+TIME_WAIT_LAST_RASTER_HI: .byte $00
+TCP_CLOSE_PENDING:      .byte 0                     ; 1 = app asked to close; FIN waits for TX to drain
+RBUF_HEAD_LO:           .byte 0
+RBUF_HEAD_HI:           .byte 0                     ; 0..15
+RBUF_TAIL_LO:           .byte 0
+RBUF_TAIL_HI:           .byte 0                     ; 0..15
 ADV_WINDOW_LAST_LO:     .byte 0
 ADV_WINDOW_LAST_HI:     .byte 0
-
 SEG_SEQ:                .byte 0,0,0,0
 SEG_ACK:                .byte 0,0,0,0
 TCP_OOO_VALID:          .byte 0
 TCP_OOO_FLAGS:          .byte 0
 TCP_OOO_SEQ:            .byte 0,0,0,0
 TCP_OOO_LEN:            .byte 0,0
-RX_META0:               .byte $00
-RX_META1:               .byte $00
-ETH_RCV_BURST_LEFT:     .byte $00
-tmp_raster:             .byte 0
+TXQ_HEAD:               .word 0                     ; where the application writes next
+TXQ_UNA:                .word 0                     ; the oldest unacknowledged byte
+TXQ_NXT:                .word 0                     ; the next byte to send
+TXQ_COUNT:              .word 0                     ; bytes held: queued + in flight
+TXQ_INFLIGHT:           .word 0                     ; bytes sent since SND.UNA (or the last rewind)
+TXQ_SENT:               .word 0                     ; SND.MAX - SND.UNA
+TX_PEER_WINDOW:         .word 0                     ; the peer's last advertised window
+SEG_WND:                .word 0                     ; the received segment's window
+TX_UNACK_PENDING:       .byte 0                     ; 1 while the retransmit timer runs
+TX_UNACK_RETRY_TICKS:   .byte 0
+TX_UNACK_RETRY_LEFT:    .byte 0
+TCP_TX_LAST_RASTER_LO:  .byte 0
+TCP_TX_LAST_RASTER_HI:  .byte 0
+TX_UNACK_SEQ:           .byte 0,0,0,0
+TX_SAVE_LOCAL_ISN:      .byte 0,0,0,0
+TCP_PEER_MAC_VALID:     .byte 0
+TCP_PEER_MAC:           .byte 0,0,0,0,0,0
+TCP_EVENT_FLAG:         .byte $00                   ; sticky ETH_STATUS_POLL events (EV_*)
+REMOTE_ISN_BUMP:        .byte $00
+CTX_END:
+CTX_SIZE = CTX_END - CTX_START
+
 host_str:               .fill DNS_HOST_BUFFER_SIZE, $00
 
 ;=============================================================================
@@ -320,28 +346,11 @@ TCP_RX_DATA_PAYLOAD_SIZE:
 ; LOCAL_ISN (the sequence number of ring[TXQ_NXT]).  SND.MAX, the highest
 ; byte ever sent, is SND.UNA + TXQ_SENT: after a timeout SND.NXT goes back to
 ; SND.UNA, but an ACK for anything sent before it is still good.
-TXQ_HEAD:               .word 0                     ; where the application writes next
-TXQ_UNA:                .word 0                     ; the oldest unacknowledged byte
-TXQ_NXT:                .word 0                     ; the next byte to send
-TXQ_COUNT:              .word 0                     ; bytes held: queued + in flight
-TXQ_INFLIGHT:           .word 0                     ; bytes sent since SND.UNA (or the last rewind)
-TXQ_SENT:               .word 0                     ; SND.MAX - SND.UNA
 TXQ_SCAN:               .word 0
 TXQ_TMP:                .word 0
 TXQ_ENQ_LEN:            .byte 0
 TXQ_SEND_LEN:           .byte 0
-TX_PEER_WINDOW:         .word 0                     ; the peer's last advertised window
-SEG_WND:                .word 0                     ; the received segment's window
 
-TX_UNACK_PENDING:       .byte 0                     ; 1 while the retransmit timer runs
-TX_UNACK_RETRY_TICKS:   .byte 0
-TX_UNACK_RETRY_LEFT:    .byte 0
-TCP_TX_LAST_RASTER_LO:  .byte 0
-TCP_TX_LAST_RASTER_HI:  .byte 0
-TX_UNACK_SEQ:           .byte 0,0,0,0
-TX_SAVE_LOCAL_ISN:      .byte 0,0,0,0
-TCP_PEER_MAC_VALID:     .byte 0
-TCP_PEER_MAC:           .byte 0,0,0,0,0,0
 TCP_RST_SAVE_LOCAL_PORT:  .byte 0,0
 TCP_RST_SAVE_REMOTE_PORT: .byte 0,0
 TCP_RST_SAVE_REMOTE_IP:   .byte 0,0,0,0
@@ -1544,7 +1553,7 @@ _copy_setup_done:
     sta HHI
     lda #<RING_BUFFER_BASE
     sta RBUF_PTR_LO
-    lda #>RING_BUFFER_BASE
+    lda CTX_RX_HI
     clc
     adc HHI
     sta RBUF_PTR_HI
@@ -1592,7 +1601,7 @@ _no_page:
     and #RING_BUFFER_PAGE_MASK
     sta HHI
     clc
-    adc #>RING_BUFFER_BASE
+    adc CTX_RX_HI
     sta RBUF_PTR_HI
 
 _no_ring_page:
@@ -2117,7 +2126,7 @@ TCP_OOO_SAVE_SEQ:
 
     lda #<TCP_OOO_BUFFER_BASE
     sta RBUF_PTR_LO
-    lda #>TCP_OOO_BUFFER_BASE
+    lda CTX_OOO_HI
     sta RBUF_PTR_HI
     lda #RING_BUFFER_BANK
     sta RBUF_PTR_BANK
@@ -2148,7 +2157,7 @@ TCP_OOO_SAVE_SRC_OK:
     taz
     bne TCP_OOO_SAVE_DST_OK
     inc HHI
-    lda #>TCP_OOO_BUFFER_BASE
+    lda CTX_OOO_HI
     clc
     adc HHI
     sta RBUF_PTR_HI
@@ -2316,7 +2325,7 @@ TCP_OOO_FLUSH_NO:
 TCP_OOO_SET_SRC_PTR:
     lda #<TCP_OOO_BUFFER_BASE
     sta RBUF_PTR_LO
-    lda #>TCP_OOO_BUFFER_BASE
+    lda CTX_OOO_HI
     clc
     adc SKIP_HI
     sta RBUF_PTR_HI
@@ -2329,7 +2338,7 @@ TCP_OOO_SET_SRC_PTR:
 TCP_OOO_SET_DST_PTR:
     lda #<RING_BUFFER_BASE
     sta RBUF_PTR_LO
-    lda #>RING_BUFFER_BASE
+    lda CTX_RX_HI
     clc
     adc HHI
     sta RBUF_PTR_HI
@@ -3539,9 +3548,6 @@ CALC_REMOTE_ISN:
     sta REMOTE_ISN+0
     rts
 
-REMOTE_ISN_BUMP:
-    .byte $00
-
 ;=============================================================================
 ; CALC_RX_TCP_BYTE_COUNT
 ;   Computes the TCP payload length of the received frame and
@@ -3700,9 +3706,6 @@ TCP_HARD_RESET:
     sta TCP_EVENT_FLAG
     rts
 
-TCP_EVENT_FLAG
-    .byte $00
-
 ;=============================================================================
 ; ETH_STATUS_POLL
 ; - Flush deferred TX (ACK/ARP) so IRQ never has to send
@@ -3727,45 +3730,20 @@ _rx_burst_loop:
 _rx_burst_done:
 
     jsr ARP_CACHE_PURGE
-
-    jsr TCP_TX_CAN_SEND
-    bne _check_synack_tick
-    jsr TCP_TX_TICK
-    jmp _after_tcp_ticks
-_check_synack_tick:
-    cmp #TCP_STATE_SYN_RECEIVED
-    bne _check_fin_tick
-    jsr TCP_SYNACK_TICK
-    jmp _after_tcp_ticks
-_check_fin_tick:
-    cmp #TCP_STATE_FIN_WAIT_1
-    beq _tick_fin_retry
-    cmp #TCP_STATE_LAST_ACK
-    bne _after_tcp_ticks
-_tick_fin_retry:
-    jsr TCP_FIN_RETRY_TICK
-_after_tcp_ticks:
-    jsr TCP_TRY_PENDING_FIN
     jsr ARP_RETRY_TICK
     jsr DNS_TICK
     jsr DHCP_STATUS_TICK
-    jsr TCP_OOO_TRY_FLUSH
-    beq _no_ooo_flush_ack
-    lda #TCP_FLAG_ACK
-    jsr ETH_BUILD_TCPIP_PACKET
-    bcs _no_ooo_flush_ack
-    jsr DEFER_CURRENT_TX
-_no_ooo_flush_ack:
-    jsr ETH_MAYBE_WINUPDATE
-    jsr ETH_PROCESS_DEFERRED
+    jsr ETH_SOCKET_TICK
+.if TCP_SOCKETS > 1
+    jsr CTX_TICK_OTHERS
+    jsr CTX_EVENT_MASK        ; X: the other sockets with events (sockets.asm)
+.else
+    ldx #$00
+.endif
 
-    ; 2) Let TIME_WAIT progress while BASIC polls
-    lda TCP_STATE
-    cmp #TCP_STATE_TIME_WAIT
-    bne _check_events
-    jsr TIME_WAIT_TICK
-
-_check_events:
+; The selected socket's events (and cleared), else 0 connected/ok, 1 closed.
+; X kept.
+ETH_STATUS_EVENTS:
     lda TCP_EVENT_FLAG
     beq _check_state          ; no events -> fall through
     pha
@@ -3793,6 +3771,46 @@ _connected:
 
 _disconnected:
     lda #$01
+    rts
+
+;=============================================================================
+; ETH_SOCKET_TICK: the timers and sends of the connection in the block
+;=============================================================================
+ETH_SOCKET_TICK:
+    jsr TCP_TX_CAN_SEND
+    bne _check_synack_tick
+    jsr TCP_TX_TICK
+    jmp _after_tcp_ticks
+_check_synack_tick:
+    cmp #TCP_STATE_SYN_RECEIVED
+    bne _check_fin_tick
+    jsr TCP_SYNACK_TICK
+    jmp _after_tcp_ticks
+_check_fin_tick:
+    cmp #TCP_STATE_FIN_WAIT_1
+    beq _tick_fin_retry
+    cmp #TCP_STATE_LAST_ACK
+    bne _after_tcp_ticks
+_tick_fin_retry:
+    jsr TCP_FIN_RETRY_TICK
+_after_tcp_ticks:
+    jsr TCP_TRY_PENDING_FIN
+    jsr TCP_OOO_TRY_FLUSH
+    beq _no_ooo_flush_ack
+    lda #TCP_FLAG_ACK
+    jsr ETH_BUILD_TCPIP_PACKET
+    bcs _no_ooo_flush_ack
+    jsr DEFER_CURRENT_TX
+_no_ooo_flush_ack:
+    jsr ETH_MAYBE_WINUPDATE
+    jsr ETH_PROCESS_DEFERRED
+
+    ; Let TIME_WAIT progress while BASIC polls
+    lda TCP_STATE
+    cmp #TCP_STATE_TIME_WAIT
+    bne _tick_done
+    jsr TIME_WAIT_TICK
+_tick_done:
     rts
 
 ;=============================================================================
@@ -4180,10 +4198,13 @@ _chk_multicast:
     lda TCP_LISTEN_ENABLED
     bne _chk_dest_ok
     
-    ; ---- Drop multicast (bit4) ----
+    ; ---- Drop multicast (bit4), but not broadcast (bit5) ----
+    ; The core sets bit4 for a broadcast too (its group bit is set), so
+    ; testing bit4 alone dropped every ARP request on real hardware.
     lda RX_META1
-    and #%00010000
-    beq _chk_dest_ok
+    and #%00110000
+    cmp #%00010000
+    bne _chk_dest_ok
 
     rts
 
@@ -4380,7 +4401,17 @@ _call_incoming_tcp:
     jsr TCP_RX_CHECKSUM_OK
     bcs _unknown_packet
 
+.if TCP_SOCKETS > 1
+    ; the segment's socket into the block while it is handled
+    lda CTX_CUR
+    pha
+    jsr TCP_DEMUX
+    jsr INCOMING_TCP_PACKET
+    plx
+    jmp CTX_SWITCH
+.else
     jmp INCOMING_TCP_PACKET
+.endif
 
 _unknown_packet:
     rts
@@ -4765,7 +4796,11 @@ ETH_CLEAR_DRIVER_STATE:
     jsr CLEAR_REMOTE_ISN
     jsr TCP_OOO_CLEAR
     jsr CLEAR_TCP_PAYLOAD
+.if TCP_SOCKETS > 1
+    jmp CTX_INIT_ALL
+.else
     rts
+.endif
 
 CONNECT_FRAME_WRAP_TICK:
     jsr ARP_READ_RASTER
@@ -5067,7 +5102,7 @@ ETH_RBUF_GET_BLOCK:
 
     lda #<RING_BUFFER_BASE
     sta RBUF_PTR_LO
-    lda #>RING_BUFFER_BASE
+    lda CTX_RX_HI
     clc
     adc HHI
     sta RBUF_PTR_HI
@@ -5103,7 +5138,7 @@ _rbuf_block_not_empty:
     and #RING_BUFFER_PAGE_MASK
     sta HHI
     clc
-    adc #>RING_BUFFER_BASE
+    adc CTX_RX_HI
     sta RBUF_PTR_HI
     bra _rbuf_block_loop
 
@@ -5583,6 +5618,8 @@ _fin_retx_fail:
 ; These live outside the stable BASIC-facing jump table. They are useful for ML
 ; experiments, but the supported application ABI remains the $2000/$42000 table.
 ;=============================================================================
+.include "sockets.asm"
+
 .cerror * > ML_EXTENSION_TABLE_BASE, "state/buffer/runtime block overlaps ML extension table"
 
 * = ML_EXTENSION_TABLE_BASE
@@ -5591,9 +5628,9 @@ _fin_retx_fail:
     jmp ETH_DNS_LOOKUP_BUFFER
     jmp ETH_INIT_ML_SAFE
     jmp ETH_GET_EXEC_BANK         ; $7609: A = EXEC_BANK (0 before it existed)
-    jmp ETH_RESERVED_ZERO
+    jmp ETH_SOCKET_SELECT         ; $760C: select socket A (sockets.asm)
     jmp ETH_DNS_START_BUFFER
-    jmp ETH_RESERVED_ZERO
+    jmp ETH_STATUS_EVENTS         ; $7612: the selected socket's events, as ETH_STATUS_POLL
     jmp ETH_RESERVED_ZERO
     jmp ETH_DNS_START_BUFFER_YLEN
     jmp ETH_ML_CALL_STAGED

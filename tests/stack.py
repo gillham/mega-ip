@@ -20,18 +20,33 @@ from net import ACK, FIN, PSH, RST, SYN  # noqa: E402,F401
 BANK4 = 0x40000
 _ASSEMBLY = None
 _READY = None
+# Builds with other options (-D), by their options: assembly(defines).
+_ASSEMBLIES = {}
+_READIES = {}
 # Set MEGAIP_COVERAGE (tests/coverage.py does) to record every executed
 # instruction of every stack in the run into this one collector.
 COVERAGE = Coverage() if os.environ.get('MEGAIP_COVERAGE') else None
 
 
-def assembly():
+def assembly(defines=None):
     """Assemble src/eth.asm from this repo, or from $MEGAIP_ROOT (e.g. an
-    older checkout, to confirm a test fails without its fix)."""
+    older checkout, to confirm a test fails without its fix).  `defines`
+    (symbol -> value, as -D) gives a build with other options, e.g. the
+    ML-only build with several sockets (test_sockets.py)."""
     global _ASSEMBLY
+    if defines:
+        key = tuple(sorted(defines.items()))
+        if key not in _ASSEMBLIES:
+            src_root = os.environ.get('MEGAIP_ROOT', ROOT)
+            _ASSEMBLIES[key] = assemble(os.path.join(src_root, 'src', 'eth.asm'),
+                                        find_tass(ROOT), defines=defines)
+        return _ASSEMBLIES[key]
     if _ASSEMBLY is None:
         src_root = os.environ.get('MEGAIP_ROOT', ROOT)
-        _ASSEMBLY = assemble(os.path.join(src_root, 'src', 'eth.asm'), find_tass(ROOT))
+        # MEGAIP_DEFINES="NAME=value[,NAME=value...]" builds every stack with
+        # other options, e.g. to run the suite on the ML-only build
+        extra = dict(d.split('=', 1) for d in os.environ.get('MEGAIP_DEFINES', '').split(',') if d)
+        _ASSEMBLY = assemble(os.path.join(src_root, 'src', 'eth.asm'), find_tass(ROOT), defines=extra)
         # MEGAIP_MUTATE="addr=byte[,addr=byte...]" (CPU addresses, hex) patches
         # the binary, for tests/mutate.py.
         patch = os.environ.get('MEGAIP_MUTATE')
@@ -67,8 +82,8 @@ class Stack:
     GATEWAY = (192, 168, 1, 1)
     MASK = (255, 255, 255, 0)
 
-    def __init__(self):
-        self.asm = assembly()
+    def __init__(self, defines=None):
+        self.asm = assembly(defines)
         self.m = Machine(cpu_map=[(0x2000, 0x7FFF, BANK4 + 0x2000)])
         self.m.coverage = COVERAGE
         self.m.load_flat(BANK4 + self.asm.start, self.asm.binary)
@@ -172,11 +187,16 @@ class Stack:
         return frames
 
     @classmethod
-    def ready(cls):
+    def ready(cls, defines=None):
         """A stack that has run ETH_INIT and has an address, gateway and mask.
         ETH_INIT waits ~4 s of raster lines, so one initialised machine is
-        kept and deep-copied for each test."""
+        kept and deep-copied for each test (one for each set of `defines`)."""
         global _READY
+        if defines:
+            key = tuple(sorted(defines.items()))
+            if key not in _READIES:
+                _READIES[key] = cls(defines).init()
+            return copy.deepcopy(_READIES[key])
         if _READY is None:
             _READY = cls().init()
         return copy.deepcopy(_READY)

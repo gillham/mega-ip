@@ -97,7 +97,7 @@ TCP_TX_PTR_OPEN:
     sta TXQ_SAVE_ZP+2
     lda RBUF_PTR_TOP
     sta TXQ_SAVE_ZP+3
-    lda #TX_RING_BANK
+    lda CTX_TX_BANK
     sta RBUF_PTR_BANK
     lda #TX_RING_BANK_HI
     sta RBUF_PTR_TOP
@@ -124,7 +124,7 @@ TCP_TX_RING_PUT:
     lda TXQ_HEAD
     sta RBUF_PTR_LO
     lda TXQ_HEAD+1
-    ora #>TX_RING_BASE
+    ora CTX_TX_HI
     sta RBUF_PTR_HI
     pla
     phz
@@ -541,7 +541,7 @@ _copy_from_ring:
     lda TXQ_SCAN
     sta RBUF_PTR_LO
     lda TXQ_SCAN+1
-    ora #>TX_RING_BASE
+    ora CTX_TX_HI
     sta RBUF_PTR_HI
     lda [RBUF_PTR_LO],z
     sta TCP_DATA_PAYLOAD,y

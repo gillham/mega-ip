@@ -25,7 +25,7 @@ ML = {    # ML extension table, bank 4 $7600+
     'dns_start_buffer': 0x760F, 'dns_start_buffer_bank1': 0x7618, 'staged': 0x761B,
     'get_byte': 0x761E, 'get_block': 0x7621,
 }
-RESERVED = [0x7609, 0x760C, 0x7612, 0x7615, 0x7624, 0x7627, 0x762A, 0x762D]
+RESERVED = [0x7615, 0x7624, 0x7627, 0x762A, 0x762D]
 CONN_CONNECTED, CONN_FAILED, CONN_IN_PROGRESS, CONN_ARP_WAIT, CONN_SYN_SENT = 1, 2, 4, 8, 16
 
 
