@@ -335,15 +335,15 @@ TCP_PASSIVE_SEND_SYNACK:
 
 ;=============================================================================
 ; Validate inbound TCP checksum over pseudo-header + TCP segment.
+; In:  C=1 the block holds the segment's socket: with SO_NO_RX_CHECKSUM in
+;      its options only the lengths are checked.  C=0: summed whatever.
 ; Out: C=0 valid, C=1 invalid/drop.
 ;=============================================================================
 TCP_RX_CHECKSUM_OK:
+    ; C on entry: 1 the block holds the segment's socket (its options apply)
     lda #$00
-    sta TCP_RX_SUM_LO
-    sta TCP_RX_SUM_HI
-    sta TCP_RX_WORD_HI
-    sta TCP_RX_WORD_LO
-
+    rol a
+    sta TCP_RX_FOUND
     ; TCP length = IPv4 total length - IPv4 header length.
     lda IPV4_RX_TOTAL_LO
     sec
@@ -400,70 +400,116 @@ _tcp_rx_offset_read:
     bcc _tcp_rx_bad
 
 _tcp_rx_hdr_fits:
-    ; Pseudo-header: source IP.
-    lda ETH_RX_FRAME_PAYLOAD+12
-    sta TCP_RX_WORD_HI
-    lda ETH_RX_FRAME_PAYLOAD+13
-    sta TCP_RX_WORD_LO
-    jsr TCP_RX_ADD_WORD
-    lda ETH_RX_FRAME_PAYLOAD+14
-    sta TCP_RX_WORD_HI
-    lda ETH_RX_FRAME_PAYLOAD+15
-    sta TCP_RX_WORD_LO
-    jsr TCP_RX_ADD_WORD
-
-    ; Pseudo-header: destination IP.
-    lda ETH_RX_FRAME_PAYLOAD+16
-    sta TCP_RX_WORD_HI
-    lda ETH_RX_FRAME_PAYLOAD+17
-    sta TCP_RX_WORD_LO
-    jsr TCP_RX_ADD_WORD
-    lda ETH_RX_FRAME_PAYLOAD+18
-    sta TCP_RX_WORD_HI
-    lda ETH_RX_FRAME_PAYLOAD+19
-    sta TCP_RX_WORD_LO
-    jsr TCP_RX_ADD_WORD
-
-    ; Pseudo-header: zero + protocol.
-    lda #$00
-    sta TCP_RX_WORD_HI
-    lda #IP_PROTO_TCP
-    sta TCP_RX_WORD_LO
-    jsr TCP_RX_ADD_WORD
-
-    ; Pseudo-header: TCP length.
+    ; SO_NO_RX_CHECKSUM: the lengths are checked, the sum is not (only for a
+    ; segment whose socket was found: C=1 on entry)
+    lda TCP_RX_FOUND
+    beq _tcp_rx_sum
+    lda TCP_SOCK_OPTIONS
+    and #SO_NO_RX_CHECKSUM
+    beq _tcp_rx_sum
+    clc
+    rts
+_tcp_rx_sum:
+    ; Sum the TCP segment, a word (high byte first) at a time, padding an
+    ; odd byte with zero.  A tight loop: the carry out of each word goes into
+    ; the next (one's complement's end-around carry, folded in at the end).
+    ; Was two subroutine calls a byte and a third a word (about 70 cycles a
+    ; byte), which with the copy into the ring held a full segment up ~10 ms.
+    lda TCP_RX_PTR_LO
+    sta _tcp_rx_hi_read+1
+    clc
+    adc #1
+    sta _tcp_rx_lo_read+1
+    lda TCP_RX_PTR_HI
+    sta _tcp_rx_hi_read+2
+    adc #0
+    sta _tcp_rx_lo_read+2
+    ; words = len / 2: X low byte, TCP_RX_WORDS_HI the pages of 256 words
     lda TCP_RX_LEN_HI
-    sta TCP_RX_WORD_HI
+    lsr
+    sta TCP_RX_WORDS_HI
     lda TCP_RX_LEN_LO
-    sta TCP_RX_WORD_LO
-    jsr TCP_RX_ADD_WORD
+    ror
+    tax
 
-    ; Sum TCP segment, padding odd byte with zero.
-_tcp_rx_sum_loop:
+    ; The pseudo-header first: zero + protocol, the TCP length, then the
+    ; source and destination IPs (its carry goes on into the segment's)
+    lda #IP_PROTO_TCP
+    clc
+    adc TCP_RX_LEN_LO
+    sta TCP_RX_SUM_LO
     lda TCP_RX_LEN_HI
-    ora TCP_RX_LEN_LO
-    beq _tcp_rx_sum_done
+    adc #0
+    sta TCP_RX_SUM_HI
+    ldy #6
+-   lda ETH_RX_FRAME_PAYLOAD+13,y
+    adc TCP_RX_SUM_LO
+    sta TCP_RX_SUM_LO
+    lda ETH_RX_FRAME_PAYLOAD+12,y
+    adc TCP_RX_SUM_HI
+    sta TCP_RX_SUM_HI
+    dey
+    dey
+    bpl -
 
-    jsr TCP_RX_READ_BYTE
-    sta TCP_RX_WORD_HI
-    jsr TCP_RX_DEC_LEN
-
-    lda TCP_RX_LEN_HI
-    ora TCP_RX_LEN_LO
-    beq _tcp_rx_odd_byte
-
-    jsr TCP_RX_READ_BYTE
-    sta TCP_RX_WORD_LO
-    jsr TCP_RX_DEC_LEN
-    bra _tcp_rx_add_segment_word
-
-_tcp_rx_odd_byte:
-    lda #$00
-    sta TCP_RX_WORD_LO
-
-_tcp_rx_add_segment_word:
-    jsr TCP_RX_ADD_WORD
-    bra _tcp_rx_sum_loop
+    ldy #0                        ; (from here on the carry is kept)
+    txa
+    ora TCP_RX_WORDS_HI
+    beq _tcp_rx_words_done
+    txa
+    beq _tcp_rx_word_page        ; X = 0: a whole page of 256 words first
+_tcp_rx_word:
+_tcp_rx_lo_read:
+    lda $ffff,y
+    adc TCP_RX_SUM_LO
+    sta TCP_RX_SUM_LO
+_tcp_rx_hi_read:
+    lda $ffff,y
+    adc TCP_RX_SUM_HI
+    sta TCP_RX_SUM_HI
+    iny
+    iny
+    bne +
+    inc _tcp_rx_lo_read+2         ; 128 words: the next page
+    inc _tcp_rx_hi_read+2
++   dex
+    bne _tcp_rx_word
+_tcp_rx_word_page:
+    lda TCP_RX_WORDS_HI           ; (lda leaves the carry)
+    beq _tcp_rx_words_done
+    dec TCP_RX_WORDS_HI
+    ldx #0                        ; 256 more words
+    bra _tcp_rx_word
+_tcp_rx_words_done:
+    ; an odd last byte: the high half of a word whose low half is 0
+    lda TCP_RX_LEN_LO
+    and #1
+    beq _tcp_rx_fold
+    lda #0
+    adc TCP_RX_SUM_LO
+    sta TCP_RX_SUM_LO
+    lda _tcp_rx_hi_read+1
+    sta _tcp_rx_odd_read+1
+    lda _tcp_rx_hi_read+2
+    sta _tcp_rx_odd_read+2
+_tcp_rx_odd_read:
+    lda $ffff,y
+    adc TCP_RX_SUM_HI
+    sta TCP_RX_SUM_HI
+_tcp_rx_fold:
+    ; the carries still out: twice is enough
+    lda TCP_RX_SUM_LO
+    adc #0
+    sta TCP_RX_SUM_LO
+    lda TCP_RX_SUM_HI
+    adc #0
+    sta TCP_RX_SUM_HI
+    lda TCP_RX_SUM_LO
+    adc #0
+    sta TCP_RX_SUM_LO
+    lda TCP_RX_SUM_HI
+    adc #0
+    sta TCP_RX_SUM_HI
 
 _tcp_rx_sum_done:
     lda TCP_RX_SUM_HI
@@ -479,50 +525,12 @@ _tcp_rx_bad:
     sec
     rts
 
-TCP_RX_READ_BYTE:
-    lda TCP_RX_PTR_LO
-    sta _tcp_rx_read_abs+1
-    lda TCP_RX_PTR_HI
-    sta _tcp_rx_read_abs+2
-_tcp_rx_read_abs:
-    lda $ffff
-    inc TCP_RX_PTR_LO
-    bne _tcp_rx_read_done
-    inc TCP_RX_PTR_HI
-_tcp_rx_read_done:
-    rts
-
-TCP_RX_DEC_LEN:
-    lda TCP_RX_LEN_LO
-    bne _tcp_rx_dec_low
-    dec TCP_RX_LEN_HI
-_tcp_rx_dec_low:
-    dec TCP_RX_LEN_LO
-    rts
-
-TCP_RX_ADD_WORD:
-    clc
-    lda TCP_RX_SUM_LO
-    adc TCP_RX_WORD_LO
-    sta TCP_RX_SUM_LO
-    lda TCP_RX_SUM_HI
-    adc TCP_RX_WORD_HI
-    sta TCP_RX_SUM_HI
-    bcc _tcp_rx_add_done
-    inc TCP_RX_SUM_LO
-    bne _tcp_rx_add_done
-    inc TCP_RX_SUM_HI
-    bne _tcp_rx_add_done
-    inc TCP_RX_SUM_LO
-_tcp_rx_add_done:
-    rts
-
 TCP_RX_LEN_LO:  .byte $00
 TCP_RX_LEN_HI:  .byte $00
 TCP_RX_PTR_LO:  .byte $00
 TCP_RX_PTR_HI:  .byte $00
 TCP_RX_HDR_LEN: .byte $00
-TCP_RX_WORD_HI: .byte $00
-TCP_RX_WORD_LO: .byte $00
 TCP_RX_SUM_HI:  .byte $00
 TCP_RX_SUM_LO:  .byte $00
+TCP_RX_WORDS_HI: .byte $00
+TCP_RX_FOUND:   .byte $00

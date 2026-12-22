@@ -119,6 +119,7 @@ ML_ONLY = 0                          ; 1: leave out what only BASIC uses (see be
 TX_RING_BANK = EXEC_BANK             ; the send ring, reached by 28-bit pointer:
 TX_RING_BASE = $7800                 ; by default in the window, above the staging area
 TCP_SOCKETS = 1                      ; TCP connections at once (sockets.asm)
+PROFILE = 0                          ; 1: time the receive path's stages (PROF_*)
 SOCKET0_SAVE = TCP_OOO_BUFFER_BASE + $0600   ; socket 0's context, when there are more
 EXTRA_SOCKETS_BASE = $2000           ; sockets 1.. ($2000 each), all in RING_BUFFER_BANK
     .endweak
@@ -285,6 +286,7 @@ TCP_PEER_MAC_VALID:     .byte 0
 TCP_PEER_MAC:           .byte 0,0,0,0,0,0
 TCP_EVENT_FLAG:         .byte $00                   ; sticky ETH_STATUS_POLL events (EV_*)
 REMOTE_ISN_BUMP:        .byte $00
+TCP_SOCK_OPTIONS:       .byte $00                   ; SO_* (ETH_SOCKET_OPTIONS)
 CTX_END:
 CTX_SIZE = CTX_END - CTX_START
 
@@ -1504,11 +1506,10 @@ _have_tail:
     lda #<ETH_RX_FRAME_PAYLOAD
     clc
     adc OFF_LO
-    sta _payload_read+1
+    sta RX_PAYLOAD_SRC
     lda #>ETH_RX_FRAME_PAYLOAD
     adc OFF_HI
-    sta _payload_read+2
-    ldy #$00
+    sta RX_PAYLOAD_SRC+1
     jmp _copy_setup_done
 
 _seg_in_order:
@@ -1516,19 +1517,21 @@ _seg_in_order:
     lda #<ETH_RX_FRAME_PAYLOAD
     clc
     adc TCP_DATA_OFFSET
-    sta _payload_read+1
+    sta RX_PAYLOAD_SRC
     lda #>ETH_RX_FRAME_PAYLOAD
     adc #$00
-    sta _payload_read+2
-    ldy #$00
+    sta RX_PAYLOAD_SRC+1
 
 _copy_setup_done:
+.if PROFILE
+    ldx #2*3                        ; TCP up to the copy
+    jsr PROF_MARK
+.endif
     ; Track how many bytes we actually store this pass
     lda #$00
     sta RX_CONSUMED_LO
     sta RX_CONSUMED_HI
 
-    jsr RBUF_SAVE_PTR_ZP
     jsr READ_TAIL_ATOMIC
 
     sec
@@ -1549,94 +1552,115 @@ _copy_setup_done:
     and #RING_BUFFER_PAGE_MASK
     sta FREE_HI
 
-    lda RBUF_HEAD_HI
-    sta HHI
-    lda #<RING_BUFFER_BASE
-    sta RBUF_PTR_LO
-    lda CTX_RX_HI
-    clc
-    adc HHI
-    sta RBUF_PTR_HI
-    lda #RING_BUFFER_BANK
-    sta RBUF_PTR_BANK
-    lda #RING_BUFFER_BANK_HI
-    sta RBUF_PTR_TOP
-    ldz RBUF_HEAD_LO
-
-    ; ------------------ copy loop ------------------
-_lp_copy_data:
+    ; The payload goes into the ring by DMA, in one piece or two (at the
+    ; ring's end): as much as is left and fits.  (A byte at a time, with
+    ; its counters, it took about 60 cycles a byte.)
+    ; count := min(remaining, free)
     lda RX_COPY_REM_LO
-    ora RX_COPY_REM_HI
-    beq _ack_what_we_took
-
+    ldx RX_COPY_REM_HI
+    cpx FREE_HI
+    bcc _rx_count_set
+    bne _rx_count_free
+    cmp FREE_LO
+    bcc _rx_count_set
+_rx_count_free:
     lda FREE_LO
-    ora FREE_HI
-    beq _ack_what_we_took
+    ldx FREE_HI
+_rx_count_set:
+    sta RX_CONSUMED_LO
+    stx RX_CONSUMED_HI
 
-_payload_read:
-    .byte $B9, $00, $00            ; LDA abs,Y (operands patched above)
-    sta [RBUF_PTR_LO],z
-
-_byte_consumed:
-    ; consumed++
-    inc RX_CONSUMED_LO
-    bne _no_carry_cons
-    inc RX_CONSUMED_HI
-
-_no_carry_cons:
-    ; advance source pointer
-    iny
-    bne _no_page
-    inc _payload_read+2            ; crossed page
-
-_no_page:
-    ; advance ring destination pointer
-    tza
-    clc
-    adc #1
-    taz
-    bne _no_ring_page
-    inc HHI
-    lda HHI
-    and #RING_BUFFER_PAGE_MASK
-    sta HHI
+    ; from: the payload (its CPU address, in EXEC_BANK)
+    lda #$00
+    sta RX_DMA_SRC_MB
+    lda #RING_BUFFER_BANK_HI
+    sta RX_DMA_DST_MB
+    lda #EXEC_BANK
+    sta RX_DMA_SRC_BANK
+    lda #RING_BUFFER_BANK
+    sta RX_DMA_DST_BANK
+    lda RX_PAYLOAD_SRC
+    sta RX_DMA_SRC
+    lda RX_PAYLOAD_SRC+1
+    sta RX_DMA_SRC+1
+    ; to: the ring's head
+    lda RBUF_HEAD_LO
+    sta RX_DMA_DST
+    lda RBUF_HEAD_HI
     clc
     adc CTX_RX_HI
-    sta RBUF_PTR_HI
+    sta RX_DMA_DST+1
 
-_no_ring_page:
-    ; free--
+    ; the first piece: up to the ring's end, (pages - head_hi) * 256 - head_lo
     sec
-    lda FREE_LO
-    sbc #1
-    sta FREE_LO
-    lda FREE_HI
-    sbc #0
-    and #RING_BUFFER_PAGE_MASK
-    sta FREE_HI
+    lda #$00
+    sbc RBUF_HEAD_LO
+    sta RX_TO_END_LO
+    lda #RING_BUFFER_PAGE_MASK+1
+    sbc RBUF_HEAD_HI
+    sta RX_TO_END_HI
+    lda RX_CONSUMED_LO
+    ldx RX_CONSUMED_HI
+    cpx RX_TO_END_HI
+    bcc _rx_piece_set
+    bne _rx_piece_to_end
+    cmp RX_TO_END_LO
+    bcc _rx_piece_set
+_rx_piece_to_end:
+    lda RX_TO_END_LO
+    ldx RX_TO_END_HI
+_rx_piece_set:
+    sta RX_DMA_LEN
+    stx RX_DMA_LEN+1
+    jsr RX_RING_DMA
 
-    ; remaining--
+    ; the rest, if any, to the ring's start
+    sec
+    lda RX_CONSUMED_LO
+    sbc RX_DMA_LEN
+    tay
+    lda RX_CONSUMED_HI
+    sbc RX_DMA_LEN+1
+    tax
+    clc
+    lda RX_DMA_SRC
+    adc RX_DMA_LEN
+    sta RX_DMA_SRC
+    lda RX_DMA_SRC+1
+    adc RX_DMA_LEN+1
+    sta RX_DMA_SRC+1
+    sty RX_DMA_LEN
+    stx RX_DMA_LEN+1
+    lda #<RING_BUFFER_BASE
+    sta RX_DMA_DST
+    lda CTX_RX_HI
+    sta RX_DMA_DST+1
+    jsr RX_RING_DMA
+
+    ; the head moves on by count
+    clc
+    lda RBUF_HEAD_LO
+    adc RX_CONSUMED_LO
+    sta RBUF_HEAD_LO
+    lda RBUF_HEAD_HI
+    adc RX_CONSUMED_HI
+    and #RING_BUFFER_PAGE_MASK
+    sta RBUF_HEAD_HI
+.if PROFILE
+    ldx #3*3                        ; the copy into the ring
+    jsr PROF_MARK
+.endif
+    ; remaining -= count
     sec
     lda RX_COPY_REM_LO
-    sbc #1
+    sbc RX_CONSUMED_LO
     sta RX_COPY_REM_LO
     lda RX_COPY_REM_HI
-    sbc #0
+    sbc RX_CONSUMED_HI
     sta RX_COPY_REM_HI
-
-    ; any left?
-    lda RX_COPY_REM_LO
-    ora RX_COPY_REM_HI
-    bne _lp_copy_data       ; Check if high byte went negative
 
     ; ------------------ ACK exactly what we took ------------------
 _ack_what_we_took:
-    tza
-    sta RBUF_HEAD_LO
-    lda HHI
-    sta RBUF_HEAD_HI
-    jsr RBUF_RESTORE_PTR_ZP
-
     ; Make CALC_REMOTE_ISN add ->consumed-> bytes only
     lda RX_CONSUMED_LO
     sta TCP_RX_DATA_PAYLOAD_SIZE
@@ -2571,6 +2595,101 @@ _tcp_rst_restore_loop:
     bpl _tcp_rst_restore_loop
     rts
 
+;=============================================================================
+; PROFILE: the time of the receive path's stages, in raster lines (about
+; 32 us), summed in PROF_ACC (3 bytes each, X = stage * 3) since PROF_START
+; or the last mark; PROF_SEGS counts the segments handled
+;=============================================================================
+.if PROFILE
+PROF_NOW:                           ; A/Y: the raster line, lo/hi
+-   ldy $D053
+    lda $D052
+    cpy $D053
+    bne -
+    pha
+    tya
+    and #$07
+    tay
+    pla
+    rts
+PROF_START:
+    php
+    jsr PROF_NOW
+    sta PROF_LAST
+    sty PROF_LAST+1
+    plp
+    rts
+PROF_MARK:
+    jsr PROF_NOW
+    pha
+    phy
+    sec
+    sbc PROF_LAST
+    sta PROF_D
+    tya
+    sbc PROF_LAST+1
+    sta PROF_D+1
+    bpl +                           ; across the frame's end: + the lines of a frame
+    clc
+    lda PROF_D
+    adc #<PROF_LINES
+    sta PROF_D
+    lda PROF_D+1
+    adc #>PROF_LINES
+    sta PROF_D+1
++   clc
+    lda PROF_ACC,x
+    adc PROF_D
+    sta PROF_ACC,x
+    lda PROF_ACC+1,x
+    adc PROF_D+1
+    sta PROF_ACC+1,x
+    lda PROF_ACC+2,x
+    adc #0
+    sta PROF_ACC+2,x
+    ply
+    pla
+    sta PROF_LAST
+    sty PROF_LAST+1
+    rts
+PROF_EVENT:                         ; log A, the frame counter and the raster line
+    pha
+    lda PROF_SEGS
+    cmp #40                         ; from the 40th segment on
+    bcc _pe_skip
+    ldx PROF_LOGI
+    cpx #PROF_LOGN*4 & $ff
+    beq _pe_skip
+    pla
+    sta PROF_LOG,x
+    lda $D7FA
+    sta PROF_LOG+1,x
+    phx
+    jsr PROF_NOW
+    plx
+    sta PROF_LOG+2,x
+    tya
+    sta PROF_LOG+3,x
+    inx
+    inx
+    inx
+    inx
+    stx PROF_LOGI
+    rts
+_pe_skip:
+    pla
+    rts
+PROF_LOGN = 48
+PROF_LINES = 526                    ; a 60 Hz frame
+PROF_LAST:  .word 0
+PROF_D:     .word 0
+PROF_ACC:   .fill 6 * 3, 0
+PROF_SEGS:  .word 0
+PROF_LOGI:  .byte 0
+PROF_LOG:   .fill PROF_LOGN * 4, 0
+.endif
+
+
 ; ================================================================================
 ; Defers transmit until out of IRQ
 ; ================================================================================
@@ -2862,6 +2981,10 @@ _ETH_BUF_SRC:
 plp
 
     ; transmit now
+.if PROFILE
+    lda #'T'
+    jsr PROF_EVENT
+.endif
     lda #$01
     sta MEGA65_ETH_COMMAND
     clc
@@ -3716,6 +3839,9 @@ TCP_HARD_RESET:
 ; - Otherwise return 0=connected/ok, 1=disconnected
 ;=============================================================================
 ETH_STATUS_POLL:
+.if PROFILE
+    jsr PROF_START
+.endif
     ; Drain a small burst of pending RX frames per poll.  One frame per poll
     ; throttles streaming clients even when the application can consume data.
     lda #ETH_RCV_BURST_MAX
@@ -3739,6 +3865,12 @@ _rx_burst_done:
     jsr CTX_EVENT_MASK        ; X: the other sockets with events (sockets.asm)
 .else
     ldx #$00
+.endif
+.if PROFILE
+    phx
+    ldx #5*3
+    jsr PROF_MARK
+    plx
 .endif
 
 ; The selected socket's events (and cleared), else 0 connected/ok, 1 closed.
@@ -4132,6 +4264,12 @@ ETH_RCV:
     rts
 
 _latch_frame:
+.if PROFILE
+    ldx #5*3                        ; the poll outside the frames
+    jsr PROF_MARK
+    lda #'L'
+    jsr PROF_EVENT
+.endif
     ; Rotate FIRST. The buffer the CPU sees is the last frame, already handled; the
     ; rotate is what makes the waiting frame visible (MEGA65 book, U-4). Reading before
     ; rotating left every frame hidden until the next one arrived.
@@ -4398,18 +4536,44 @@ _udp_maybe_dns:
     jmp DNS_UDP_IN
 
 _call_incoming_tcp:
-    jsr TCP_RX_CHECKSUM_OK
-    bcs _unknown_packet
-
+.if PROFILE
+    ldx #0*3                        ; up to here: the frame, its checks, IP
+    jsr PROF_MARK
+.endif
 .if TCP_SOCKETS > 1
-    ; the segment's socket into the block while it is handled
+    ; the segment's socket into the block while it is handled; first, so
+    ; that its options say whether the checksum is summed
     lda CTX_CUR
     pha
     jsr TCP_DEMUX
+    jsr TCP_RX_CHECKSUM_OK          ; C from TCP_DEMUX: 1 its socket found
+.if PROFILE
+    php
+    ldx #1*3                        ; the TCP checksum
+    jsr PROF_MARK
+    plp
+.endif
+    bcs _tcp_drop
     jsr INCOMING_TCP_PACKET
+.if PROFILE
+    ldx #4*3                        ; after the copy: the ACK and the rest
+    jsr PROF_MARK
+    lda #'D'
+    jsr PROF_EVENT
+    inc PROF_SEGS
+    bne +
+    inc PROF_SEGS+1
++
+.endif
+    plx
+    jmp CTX_SWITCH
+_tcp_drop:
     plx
     jmp CTX_SWITCH
 .else
+    sec                             ; the one socket: its options apply
+    jsr TCP_RX_CHECKSUM_OK
+    bcs _unknown_packet
     jmp INCOMING_TCP_PACKET
 .endif
 
@@ -4745,6 +4909,7 @@ _again:
 
 ETH_CLEAR_DRIVER_STATE:
     lda #$00
+    sta TCP_SOCK_OPTIONS
     sta RBUF_HEAD_HI
     sta RBUF_HEAD_LO
     sta RBUF_TAIL_HI
@@ -5063,101 +5228,105 @@ DNS2_REQUERY_CNAME_FAIL:
 ; Out: A/X/Z = count copied.
 ;=============================================================================
 ETH_RBUF_GET_BLOCK:
+    ; By DMA, in one piece or two (at the ring's end).  (A byte at a time
+    ; through 32-bit pointers it took about 30 cycles a byte.)
     sta RBUF_BLOCK_DEST_LO
     stx RBUF_BLOCK_DEST_HI
     sty RBUF_BLOCK_DEST_BANK
     tza
     sta RBUF_BLOCK_MAX
-    lda #$00
-    sta RBUF_BLOCK_COUNT
-
     php
     sei
-
-    lda $45
-    sta RBUF_BLOCK_SAVE45
-    lda $46
-    sta RBUF_BLOCK_SAVE46
-    lda $47
-    sta RBUF_BLOCK_SAVE47
-    lda $48
-    sta RBUF_BLOCK_SAVE48
-
-    lda RBUF_BLOCK_DEST_LO
-    sta $45
-    lda RBUF_BLOCK_DEST_HI
-    sta $46
-    lda RBUF_BLOCK_DEST_BANK
-    sta $47
-    lda #$00
-    sta $48
-
-    jsr RBUF_SAVE_PTR_ZP
+    jsr MEGA65_IO_ENABLE            ; (the DMA's $D707)
     jsr READ_HEAD_ATOMIC
 
-    lda RBUF_TAIL_LO
-    sta HLO
-    lda RBUF_TAIL_HI
-    sta HHI
-
-    lda #<RING_BUFFER_BASE
-    sta RBUF_PTR_LO
-    lda CTX_RX_HI
-    clc
-    adc HHI
-    sta RBUF_PTR_HI
-    lda #RING_BUFFER_BANK
-    sta RBUF_PTR_BANK
-    lda #RING_BUFFER_BANK_HI
-    sta RBUF_PTR_TOP
-
-_rbuf_block_loop:
-    lda RBUF_BLOCK_COUNT
-    cmp RBUF_BLOCK_MAX
-    bcs _rbuf_block_done
-
-    lda HLO
-    cmp TMP_HEAD_LO
-    bne _rbuf_block_not_empty
-    lda HHI
-    cmp TMP_HEAD_HI
-    beq _rbuf_block_done
-
-_rbuf_block_not_empty:
-    ldz HLO
-    lda [RBUF_PTR_LO],z
-    ldz RBUF_BLOCK_COUNT
-    sta [$45],z
-
-    inc RBUF_BLOCK_COUNT
-
-    inc HLO
-    bne _rbuf_block_loop
-    inc HHI
-    lda HHI
+    ; count := min(max, waiting)
+    sec
+    lda TMP_HEAD_LO
+    sbc RBUF_TAIL_LO
+    tax
+    lda TMP_HEAD_HI
+    sbc RBUF_TAIL_HI
     and #RING_BUFFER_PAGE_MASK
-    sta HHI
+    bne _gb_max                     ; 256 or more waiting
+    cpx RBUF_BLOCK_MAX
+    bcc _gb_count
+_gb_max:
+    ldx RBUF_BLOCK_MAX
+_gb_count:
+    stx RBUF_BLOCK_COUNT
+    txa
+    beq _gb_done
+
+    ; the first piece: up to the ring's end (less than 256 bytes away only
+    ; in its last page)
+    lda RBUF_TAIL_HI
+    cmp #RING_BUFFER_PAGE_MASK
+    bne _gb_piece
+    lda #$00
+    sec
+    sbc RBUF_TAIL_LO                ; to the end; 0: a whole page
+    beq _gb_piece
+    cmp RBUF_BLOCK_COUNT
+    bcs _gb_piece
+    tax
+_gb_piece:
+    stx RX_DMA_LEN
+    lda #$00
+    sta RX_DMA_LEN+1
+    lda RBUF_TAIL_LO
+    sta RX_DMA_SRC
+    lda RBUF_TAIL_HI
     clc
     adc CTX_RX_HI
-    sta RBUF_PTR_HI
-    bra _rbuf_block_loop
+    sta RX_DMA_SRC+1
+    lda RBUF_BLOCK_DEST_LO
+    sta RX_DMA_DST
+    lda RBUF_BLOCK_DEST_HI
+    sta RX_DMA_DST+1
+    lda RBUF_BLOCK_DEST_BANK
+    sta RX_DMA_DST_BANK
+    lda #RING_BUFFER_BANK_HI
+    sta RX_DMA_SRC_MB
+    lda #RING_BUFFER_BANK
+    sta RX_DMA_SRC_BANK
+    lda #$00
+    sta RX_DMA_DST_MB
+    jsr RX_RING_DMA
 
-_rbuf_block_done:
-    lda HLO
-    sta RBUF_TAIL_LO
-    lda HHI
+    ; the rest, from the ring's start
+    lda RBUF_BLOCK_COUNT
+    sec
+    sbc RX_DMA_LEN
+    beq _gb_moved
+    tax
+    clc
+    lda RX_DMA_DST
+    adc RX_DMA_LEN
+    sta RX_DMA_DST
+    lda RX_DMA_DST+1
+    adc #$00
+    sta RX_DMA_DST+1
+    stx RX_DMA_LEN
+    lda #<RING_BUFFER_BASE
+    sta RX_DMA_SRC
+    lda CTX_RX_HI
+    sta RX_DMA_SRC+1
+    jsr RX_RING_DMA
+
+_gb_moved:
+    ; tail += count
+    clc
+    lda RBUF_TAIL_LO
+    adc RBUF_BLOCK_COUNT
+    tax
+    lda RBUF_TAIL_HI
+    adc #$00
+    and #RING_BUFFER_PAGE_MASK
     sta RBUF_TAIL_HI
-    jsr RBUF_RESTORE_PTR_ZP
+    stx RBUF_TAIL_LO
 
-    lda RBUF_BLOCK_SAVE45
-    sta $45
-    lda RBUF_BLOCK_SAVE46
-    sta $46
-    lda RBUF_BLOCK_SAVE47
-    sta $47
-    lda RBUF_BLOCK_SAVE48
-    sta $48
-
+_gb_done:
     lda RBUF_BLOCK_COUNT
     tax
     taz
@@ -5169,10 +5338,6 @@ RBUF_BLOCK_DEST_HI:   .byte $00
 RBUF_BLOCK_DEST_BANK: .byte $00
 RBUF_BLOCK_MAX:       .byte $00
 RBUF_BLOCK_COUNT:     .byte $00
-RBUF_BLOCK_SAVE45:    .byte $00
-RBUF_BLOCK_SAVE46:    .byte $00
-RBUF_BLOCK_SAVE47:    .byte $00
-RBUF_BLOCK_SAVE48:    .byte $00
 
 ;=============================================================================
 ; The bank this build runs from (EXEC_BANK), plus $80 in the ML-only build:
@@ -5636,7 +5801,7 @@ _fin_retx_fail:
     jmp ETH_ML_CALL_STAGED
     jmp ETH_RBUF_GET_BYTE
     jmp ETH_RBUF_GET_BLOCK
-    jmp ETH_RESERVED_ZERO
+    jmp ETH_SOCKET_OPTIONS        ; $7624: the selected socket's options (SO_*)
     jmp ETH_RESERVED_ZERO
     jmp ETH_RESERVED_ZERO
     jmp ETH_RESERVED_ZERO
@@ -5851,6 +6016,47 @@ _ml_call_jsr:
     rts
 
 .endif                                  ; !ML_ONLY
+; (here, after the table: the block before it is full in the BASIC build)
+;=============================================================================
+; RX_RING_DMA: copy RX_DMA_LEN bytes (none when 0) from RX_DMA_SRC (CPU
+; address in EXEC_BANK) to RX_DMA_DST in the receive ring's bank
+;=============================================================================
+.cerror (RING_BUFFER_BASE & $ff) != 0, "the receive ring must start on a page"
+RX_RING_DMA:
+    lda RX_DMA_LEN
+    ora RX_DMA_LEN+1
+    beq RX_DMA_NONE                ; (a DMA length of 0 is 64 KB)
+    php
+    sei
+    sta $D707
+    .byte $80                       ; enhanced dma - src bits 20-27
+RX_DMA_SRC_MB:
+    .byte $00
+    .byte $81                       ; enhanced dma - dest bits 20-27
+RX_DMA_DST_MB:
+    .byte RING_BUFFER_BANK_HI
+    .byte $00                       ; end of job options
+    .byte $00                       ; copy
+RX_DMA_LEN:
+    .word $0000
+RX_DMA_SRC:
+    .word $0000
+RX_DMA_SRC_BANK:
+    .byte EXEC_BANK
+RX_DMA_DST:
+    .word $0000
+RX_DMA_DST_BANK:
+    .byte RING_BUFFER_BANK
+    .byte $00                       ; command high byte
+    .word $0000                     ; modulo (ignored)
+    plp
+RX_DMA_NONE:
+    rts
+
+RX_PAYLOAD_SRC: .word 0              ; the payload's CPU address
+RX_TO_END_LO:   .byte 0
+RX_TO_END_HI:   .byte 0
+
 .cerror * > ML_CALL_STAGING_BASE, "ML extension table overlaps ML call staging area"
 
 * = ML_CALL_STAGING_BASE

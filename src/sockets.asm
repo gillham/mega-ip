@@ -46,6 +46,25 @@ _bad:
     sec
     rts
 
+;=============================================================================
+; ETH_SOCKET_OPTIONS ($7624)
+; In:  A = the selected socket's options, SO_* bits; others are ignored
+; Out: A = the options it has now, C=0.  (Before this call existed the entry
+;      returned A = 0, so a caller can tell an option was not taken.)  They
+;      stay until changed or ETH_INIT: set them for each new connection.
+;   SO_NO_RX_CHECKSUM ($01): received TCP segments are not summed (their
+;      lengths are still checked; the IP header's checksum is still summed).
+;      For a stream from a machine on the same LAN, where Ethernet's CRC
+;      already checks each frame: it saves about 0.7 ms a full segment.
+;=============================================================================
+SO_NO_RX_CHECKSUM = $01
+SO_ALL = SO_NO_RX_CHECKSUM
+ETH_SOCKET_OPTIONS:
+    and #SO_ALL
+    sta TCP_SOCK_OPTIONS
+    clc
+    rts
+
 .if TCP_SOCKETS > 1
 
 SOCKET_SPAN = $2000
@@ -267,6 +286,7 @@ _busy:
 ; destination port (CLOSED and listening, as INCOMING_TCP_PACKET's passive
 ; open wants).  For none the block stays as it is, and INCOMING_TCP_PACKET
 ; answers with a reset as before.
+; Out: C=1 a socket was found (and is in the block), C=0 none.
 ;=============================================================================
 TCP_DEMUX:
     ldx CTX_CUR
@@ -323,9 +343,12 @@ _listener:
 _listener_next:
     dex
     bpl _listener
+    clc
     rts
 _found:
-    jmp CTX_SWITCH
+    jsr CTX_SWITCH
+    sec
+    rts
 
 ;=============================================================================
 ; ETH_STATUS_POLL's timers and sends for every open socket but the selected
